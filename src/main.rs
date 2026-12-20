@@ -67,6 +67,7 @@ struct App {
     interval: u32,
     /// Foreground process and whether it may get an overlay.
     foreground: (u32, bool),
+    fullscreen: FullscreenNotice,
     sensors: Option<Sensors>,
     sensors_read: Option<Instant>,
     last_game: Instant,
@@ -76,6 +77,15 @@ struct App {
     font: Option<Font>,
     canvas: Option<Canvas>,
     graph: Vec<f32>,
+}
+
+/// Windows draws nothing over a game in exclusive fullscreen, notifications
+/// included, so the explanation is held back until the game is left.
+#[derive(Default)]
+struct FullscreenNotice {
+    /// Programs already explained, so each is mentioned once per run.
+    seen: Vec<String>,
+    pending: Option<String>,
 }
 
 thread_local! {
@@ -89,7 +99,15 @@ fn main() {
         let mutex = CreateMutexW(null(), 0, name.as_ptr());
         let wait = WaitForSingleObject(mutex, 3000);
         if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-            return; // already running
+            // Also reached when the running copy is elevated and we are not:
+            // its mutex cannot be opened, so the wait fails at once.
+            message(
+                "FeatherFPS is already running. Look for the green \"60\" icon in the tray, \
+                 next to the clock.\n\nThe overlay appears when a game is in front. Press \
+                 Ctrl+Shift+F10 if it was switched off.",
+                MB_ICONINFORMATION,
+            );
+            return;
         }
 
         let session = match etw::Session::start() {
@@ -101,23 +119,22 @@ fn main() {
                 return;
             }
             Err(code) => {
-                message(&format!(
-                    "Windows refused to start frame tracing (error {code})."
-                ));
+                let text = format!("Windows refused to start frame tracing (error {code}).");
+                message(&text, MB_ICONERROR);
                 return;
             }
         };
 
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if !run(session) {
-            message("Could not create the overlay window.");
+            message("Could not create the overlay window.", MB_ICONERROR);
         }
     }
 }
 
-fn message(text: &str) {
+fn message(text: &str, icon: MESSAGEBOX_STYLE) {
     let (text, title) = (wide(text), wide(APP));
-    unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+    unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), icon) };
 }
 
 /// Frame tracing needs administrator rights (or membership of the
@@ -178,6 +195,7 @@ unsafe fn run(session: etw::Session) -> bool {
             visible: false,
             interval: IDLE_MS,
             foreground: (0, false),
+            fullscreen: FullscreenNotice::default(),
             sensors: None,
             sensors_read: None,
             last_game: Instant::now(),
@@ -359,14 +377,13 @@ impl App {
         d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         d.uCallbackMessage = WM_TRAY;
         d.hIcon = self.icon;
-        for (to, from) in d.szTip.iter_mut().zip(wide(APP)) {
-            *to = from;
-        }
+        copy_text(&mut d.szTip, APP);
         unsafe { Shell_NotifyIconW(action, &d) };
     }
 
     fn tick(&mut self) {
         let shown = self.enabled && self.update();
+        self.check_fullscreen(shown);
         if shown != self.visible {
             self.visible = shown;
             unsafe { ShowWindow(self.window, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
@@ -387,6 +404,39 @@ impl App {
             self.interval = interval;
             unsafe { SetTimer(self.window, TIMER, interval, None) };
         }
+    }
+
+    fn check_fullscreen(&mut self, shown: bool) {
+        if shown {
+            let name = process_name_cached(self.foreground.0);
+            if !self.fullscreen.seen.contains(&name) && exclusive_fullscreen() {
+                self.fullscreen.seen.push(name.clone());
+                self.fullscreen.pending = Some(name);
+            }
+        } else if self.fullscreen.pending.is_some()
+            && !exclusive_fullscreen()
+            && let Some(name) = self.fullscreen.pending.take()
+        {
+            self.notify(
+                "Overlay hidden by fullscreen?",
+                &format!(
+                    "{name} is in exclusive fullscreen, which can hide the overlay. \
+                     Switch the game to borderless or windowed mode to see it."
+                ),
+            );
+        }
+    }
+
+    fn notify(&self, title: &str, text: &str) {
+        let mut d: NOTIFYICONDATAW = unsafe { zeroed() };
+        d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = self.window;
+        d.uID = 1;
+        d.uFlags = NIF_INFO;
+        d.dwInfoFlags = NIIF_INFO;
+        copy_text(&mut d.szInfoTitle, title);
+        copy_text(&mut d.szInfo, text);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
     }
 
     /// Redraw for the foreground program; false if it has nothing to show.
@@ -539,6 +589,21 @@ impl App {
         self.gpu = s.gpu();
         self.ram = sensors::ram_mb();
         self.sensors_read = Some(Instant::now());
+    }
+}
+
+/// Copy into a fixed-size, zeroed field, always leaving a terminator.
+fn copy_text(to: &mut [u16], text: &str) {
+    let room = to.len() - 1;
+    for (to, from) in to[..room].iter_mut().zip(text.encode_utf16()) {
+        *to = from;
+    }
+}
+
+fn exclusive_fullscreen() -> bool {
+    let mut state = 0;
+    unsafe {
+        SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN
     }
 }
 

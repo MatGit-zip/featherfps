@@ -38,7 +38,7 @@ Measured on an i7-13620H: 0% CPU with no game in front, and about 0.8% of one co
 
 ## Limits
 
-- **Exclusive fullscreen** games cover the overlay. Use borderless or windowed mode.
+- **Exclusive fullscreen** games cover the overlay. Use borderless or windowed mode. FeatherFPS reminds you with a notification when you leave such a game.
 - Having any window above a borderless game can make Windows compose the frame, which may add a little latency.
 - There is no CPU temperature. Reading it requires a kernel driver.
 - The GPU rows show the first NVIDIA GPU, even if the game runs on another one.
